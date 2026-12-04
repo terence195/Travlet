@@ -2,6 +2,9 @@ package com.terence.travlet.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -14,25 +17,25 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,6 +44,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -48,9 +52,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -58,22 +59,25 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.text.TextRecognition
-import com.google.mlkit.vision.text.japanese.JapaneseTextRecognizerOptions
-import com.terence.travlet.data.ExchangeRates
+import com.terence.travlet.data.PhotoStore
 import com.terence.travlet.scan.DetectedPrice
+import com.terence.travlet.scan.Recognizers
 import com.terence.travlet.scan.TextScanner
 import com.terence.travlet.ui.theme.CameraDark
 import com.terence.travlet.ui.theme.Ink
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-/** Screen 1: camera, currency picker and the scan button. */
+/** The camera screen: scan a price, or pick a photo from the camera roll. */
 @Composable
 fun ScanScreen(
+    /** The currency prices are in on this trip: decides which script the scanner reads. */
     localCurrency: String,
-    onLocalCurrencyChange: (String) -> Unit,
-    onPricesFound: (List<DetectedPrice>) -> Unit,
+    onPricesFound: (prices: List<DetectedPrice>, photoPath: String?) -> Unit,
     onOpenTrip: () -> Unit,
-    onOpenSpending: () -> Unit,
+    onAddManually: () -> Unit,
+    onOpenTrips: () -> Unit,
 ) {
     val context = LocalContext.current
     var hasPermission by remember {
@@ -87,16 +91,12 @@ fun ScanScreen(
     ) { granted -> hasPermission = granted }
 
     LaunchedEffect(Unit) { if (!hasPermission) askPermission.launch(Manifest.permission.CAMERA) }
+    // Without the camera you can still read a photo from the camera roll.
+    val upload = rememberPhotoUpload(localCurrency, onPricesFound)
 
     Box(Modifier.fillMaxSize().background(CameraDark)) {
         if (hasPermission) {
-            CameraWithScan(
-                localCurrency = localCurrency,
-                onLocalCurrencyChange = onLocalCurrencyChange,
-                onPricesFound = onPricesFound,
-                onOpenTrip = onOpenTrip,
-                onOpenSpending = onOpenSpending,
-            )
+            CameraWithScan(localCurrency, onPricesFound, onOpenTrip, onAddManually, onOpenTrips)
         } else {
             Column(
                 Modifier.align(Alignment.Center).padding(32.dp),
@@ -113,48 +113,111 @@ fun ScanScreen(
                     onClick = { askPermission.launch(Manifest.permission.CAMERA) },
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Ink),
                 ) { Text("Allow camera") }
+                TextButton(onClick = { upload.pick() }, enabled = !upload.busy) {
+                    Text(
+                        if (upload.busy) "Reading prices…" else "Upload a photo instead",
+                        color = Color.White, style = MaterialTheme.typography.labelLarge,
+                    )
+                }
             }
         }
     }
 }
 
+private const val HINT = "Fill the frame with the receipt or price tag, hold still, then tap"
+
+// Size of the white aiming frame. The whole photo is read; the frame just helps you aim.
+private val FRAME_WIDTH = 320.dp
+private val FRAME_HEIGHT = 460.dp
+
 @Composable
 private fun CameraWithScan(
     localCurrency: String,
-    onLocalCurrencyChange: (String) -> Unit,
-    onPricesFound: (List<DetectedPrice>) -> Unit,
+    onPricesFound: (List<DetectedPrice>, String?) -> Unit,
     onOpenTrip: () -> Unit,
-    onOpenSpending: () -> Unit,
+    onAddManually: () -> Unit,
+    onOpenTrips: () -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     val imageCapture = remember {
         ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
     }
-    val recognizer = remember { TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build()) }
+    // The text model for the writing system used in the trip's country.
+    val recognizer = remember(localCurrency) { Recognizers.forCurrency(localCurrency) }
     var scanning by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("Point at a price tag or menu, then tap to scan") }
+    var message by remember { mutableStateOf(HINT) }
+
+    // What the reader saw on the last scan that found no price, so you can check it.
+    var lastTextRead by remember { mutableStateOf<String?>(null) }
+    var showTextRead by remember { mutableStateOf(false) }
+
+    /** Reads the prices on an upright photo, from the camera or the camera roll. */
+    fun readPhoto(photo: Bitmap) {
+        recognizer.process(InputImage.fromBitmap(photo, 0))
+            .addOnSuccessListener { result ->
+                val prices = TextScanner.findPrices(result)
+                if (prices.isEmpty()) {
+                    lastTextRead = result.text
+                    message = if (result.text.isBlank()) {
+                        "Couldn't read any text. Use a sharp photo with good light and try again."
+                    } else {
+                        "Read some text but no prices. Try again, or tap Show what was read."
+                    }
+                    scanning = false
+                } else {
+                    scope.launch {
+                        val photoPath = withContext(Dispatchers.IO) {
+                            runCatching { PhotoStore.save(context, photo, 0) }.getOrNull()
+                        }
+                        message = HINT
+                        scanning = false
+                        onPricesFound(prices, photoPath)
+                    }
+                }
+            }
+            .addOnFailureListener {
+                message = "Couldn't read the text. Try again."
+                scanning = false
+            }
+    }
+
+    // Android's photo picker needs no storage permission.
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri == null || scanning) return@rememberLauncherForActivityResult
+        scanning = true
+        message = "Reading prices…"
+        lastTextRead = null
+        scope.launch {
+            val photo = withContext(Dispatchers.IO) { loadPickedPhoto(context, uri) }
+            if (photo == null) {
+                message = "Couldn't open that photo. Try another one."
+                scanning = false
+            } else {
+                readPhoto(photo)
+            }
+        }
+    }
 
     fun scan() {
         if (scanning) return
         scanning = true
+        message = "Reading prices…"
+        lastTextRead = null
         imageCapture.takePicture(
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    val input = InputImage.fromBitmap(image.toBitmap(), image.imageInfo.rotationDegrees)
+                    val whole = image.toBitmap()
+                    val rotation = image.imageInfo.rotationDegrees
                     image.close()
-                    recognizer.process(input)
-                        .addOnSuccessListener { result ->
-                            val prices = TextScanner.findPrices(result)
-                            if (prices.isEmpty()) {
-                                message = "No prices found. Move closer and try again."
-                            } else {
-                                onPricesFound(prices)
-                            }
-                        }
-                        .addOnFailureListener { message = "Couldn't read the text. Try again." }
-                        .addOnCompleteListener { scanning = false }
+                    scope.launch {
+                        // Read the whole photo, turned upright. The frame on screen is only an
+                        // aiming guide, so long receipts are never cut off.
+                        val photo = withContext(Dispatchers.Default) { upright(whole, rotation) }
+                        readPhoto(photo)
+                    }
                 }
 
                 override fun onError(exception: ImageCaptureException) {
@@ -166,7 +229,6 @@ private fun CameraWithScan(
     }
 
     Box(Modifier.fillMaxSize()) {
-        // Live camera preview
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
@@ -177,32 +239,18 @@ private fun CameraWithScan(
                     val preview = Preview.Builder().build()
                     preview.setSurfaceProvider(previewView.surfaceProvider)
                     provider.unbindAll()
-                    provider.bindToLifecycle(
-                        lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture,
-                    )
+                    provider.bindToLifecycle(lifecycleOwner, CameraSelector.DEFAULT_BACK_CAMERA, preview, imageCapture)
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView
             },
         )
 
-        ScanFrame(Modifier.align(Alignment.Center).size(width = 290.dp, height = 330.dp))
+        ScanFrame(Modifier.align(Alignment.Center).size(width = FRAME_WIDTH, height = FRAME_HEIGHT))
 
-        // Top bar: trip name and currency picker
-        Row(
-            Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            TextButton(
-                onClick = onOpenTrip,
-                shape = CircleShape,
-                colors = ButtonDefaults.textButtonColors(containerColor = Glass, contentColor = Color.White),
-            ) { Text("Tokyo trip", style = MaterialTheme.typography.labelLarge) }
-
-            CurrencyPicker(localCurrency, onLocalCurrencyChange)
+        Box(Modifier.statusBarsPadding().padding(horizontal = 20.dp, vertical = 12.dp)) {
+            RoundIconButton(MenuIcon, "All trips", onOpenTrips, container = Glass, content = Color.White)
         }
 
-        // Bottom: hint and buttons
         Column(
             Modifier
                 .align(Alignment.BottomCenter)
@@ -213,60 +261,67 @@ private fun CameraWithScan(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(22.dp),
         ) {
-            Text(message, color = Color(0xFFE4E8EE), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(message, color = Color(0xFFE4E8EE), style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+                if (lastTextRead?.isNotBlank() == true) {
+                    TextButton(onClick = { showTextRead = true }) {
+                        Text("Show what was read", color = Color.White, style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+                TextButton(onClick = onAddManually) {
+                    Text("Or type it in", color = Color.White, style = MaterialTheme.typography.labelLarge)
+                }
+            }
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                RoundIconButton(WalletIcon, "Trip budget", onOpenTrip)
+                RoundIconButton(WalletIcon, "Trip budget", onOpenTrip, container = Color(0x24FFFFFF), content = Color.White, size = 52.dp)
                 ShutterButton(scanning = scanning, onClick = ::scan)
-                RoundIconButton(ChartIcon, "Spending charts", onOpenSpending)
+                RoundIconButton(
+                    GalleryIcon, "Choose a photo",
+                    { if (!scanning) pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    container = Color(0x24FFFFFF), content = Color.White, size = 52.dp,
+                )
             }
         }
     }
+
+    if (showTextRead) {
+        AlertDialog(
+            onDismissRequest = { showTextRead = false },
+            title = { Text("What the camera read") },
+            text = {
+                Text(
+                    lastTextRead.orEmpty(),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                )
+            },
+            confirmButton = { TextButton(onClick = { showTextRead = false }) { Text("Close") } },
+        )
+    }
+}
+
+/** Turns the photo the right way up. */
+private fun upright(photo: Bitmap, rotationDegrees: Int): Bitmap {
+    if (rotationDegrees == 0) return photo
+    val turn = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+    return Bitmap.createBitmap(photo, 0, 0, photo.width, photo.height, turn, true)
 }
 
 private val Glass = Color(0xB8141820)
 
 @Composable
-private fun CurrencyPicker(selected: String, onSelect: (String) -> Unit) {
-    var open by remember { mutableStateOf(false) }
-    Box {
-        TextButton(
-            onClick = { open = true },
-            shape = CircleShape,
-            colors = ButtonDefaults.textButtonColors(containerColor = Glass, contentColor = Color.White),
-        ) { Text("$selected to HKD", style = MaterialTheme.typography.labelLarge) }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            ExchangeRates.supported.filter { it != "HKD" }.forEach { code ->
-                DropdownMenuItem(text = { Text(code) }, onClick = { onSelect(code); open = false })
-            }
-        }
-    }
-}
-
-@Composable
 private fun ShutterButton(scanning: Boolean, onClick: () -> Unit) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(80.dp).border(4.dp, Color.White, CircleShape),
-    ) {
+    IconButton(onClick = onClick, modifier = Modifier.size(80.dp).border(4.dp, Color.White, CircleShape)) {
         if (scanning) {
             CircularProgressIndicator(color = Color.White, strokeWidth = 3.dp, modifier = Modifier.size(36.dp))
         } else {
             Box(Modifier.size(60.dp).background(Color.White, CircleShape))
         }
     }
-}
-
-@Composable
-private fun RoundIconButton(icon: ImageVector, description: String, onClick: () -> Unit) {
-    IconButton(
-        onClick = onClick,
-        modifier = Modifier.size(52.dp),
-        colors = IconButtonDefaults.iconButtonColors(containerColor = Color(0x24FFFFFF), contentColor = Color.White),
-    ) { Icon(icon, contentDescription = description) }
 }
 
 /** The four white corners that show where to aim. */
@@ -289,19 +344,3 @@ private fun ScanFrame(modifier: Modifier) {
         }
     }
 }
-
-// Simple stroke icons, so the project doesn't need the extended icons library.
-private fun strokeIcon(name: String, pathData: String): ImageVector =
-    ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f).apply {
-        addPath(
-            pathData = PathParser().parsePathString(pathData).toNodes(),
-            fill = null,
-            stroke = SolidColor(Color.White),
-            strokeLineWidth = 2f,
-            strokeLineCap = StrokeCap.Round,
-        )
-    }.build()
-
-val WalletIcon = strokeIcon("Wallet", "M5 6h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2zM3 10h18M16 15h2")
-val ChartIcon = strokeIcon("Chart", "M4 20V10M10 20V4M16 20v-7M22 20H2")
-val BackIcon = strokeIcon("Back", "M15 18l-6-6 6-6")

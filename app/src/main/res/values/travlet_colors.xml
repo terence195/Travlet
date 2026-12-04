@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The blue from the Travlet logo: app icon background and launch screen. -->
+    <color name="travlet_blue">#1E4178</color>
+</resources>

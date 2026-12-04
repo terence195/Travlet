@@ -9,7 +9,7 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.terence.travlet.R
 
-// Hanken Grotesk: put the four .ttf files in app/src/main/res/font/ (see setup steps).
+// Hanken Grotesk, from res/font.
 val Hanken = FontFamily(
     Font(R.font.hanken_grotesk_regular, FontWeight.Normal),
     Font(R.font.hanken_grotesk_medium, FontWeight.Medium),

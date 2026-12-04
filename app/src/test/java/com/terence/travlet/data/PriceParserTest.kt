@@ -13,6 +13,9 @@ class PriceParserTest {
         return found[0]
     }
 
+    private fun none(line: String) =
+        assertTrue("Expected no price in \"$line\"", PriceParser.parseLine(line).isEmpty())
+
     @Test fun yenWithComma() {
         val p = single("¥1,280")
         assertEquals(1280.0, p.amount, 0.001)
@@ -83,28 +86,65 @@ class PriceParserTest {
         val p = single("$4.99")
         assertEquals(4.99, p.amount, 0.001)
         assertNull(p.currency)
+        assertTrue(p.hasSymbol)
     }
 
     @Test fun bareMenuPrice() {
         val p = single("Gyoza 450")
         assertEquals(450.0, p.amount, 0.001)
         assertNull(p.currency)
-    }
-
-    @Test fun ignoresPhoneNumbers() {
-        assertTrue(PriceParser.parseLine("Tel 03-1234-5678").isEmpty())
-    }
-
-    @Test fun ignoresOpeningHours() {
-        assertTrue(PriceParser.parseLine("Open 11:00-22:00").isEmpty())
-    }
-
-    @Test fun ignoresNumbersInsideWords() {
-        assertTrue(PriceParser.parseLine("Table 4 seats").isEmpty())
+        assertTrue(!p.hasSymbol)
     }
 
     @Test fun twoPricesOnOneLine() {
         val found = PriceParser.parseLine("Small ¥450  Large ¥650")
         assertEquals(listOf(450.0, 650.0), found.map { it.amount })
     }
+
+    @Test fun priceRange() {
+        val found = PriceParser.parseLine("¥500-¥800")
+        assertEquals(listOf(500.0, 800.0), found.map { it.amount })
+    }
+
+    @Test fun yuanSignDoesNotSayWhichCurrency() {
+        val p = single("58元")
+        assertEquals(58.0, p.amount, 0.001)
+        assertNull(p.currency)
+        assertTrue(p.hasSymbol)
+        assertEquals("HKD", PriceParser.sourceCurrency(p, "HKD"))
+        assertEquals("CNY", PriceParser.sourceCurrency(p, "CNY"))
+    }
+
+    @Test fun currencyCodeBeforeTheNumber() {
+        val p = single("HKD 58.00")
+        assertEquals(58.0, p.amount, 0.001)
+        assertEquals("HKD", p.currency)
+    }
+
+    @Test fun yenSignMeansYuanOnAChinaTrip() {
+        val p = single("牛肉面 ¥28")
+        assertEquals("CNY", PriceParser.sourceCurrency(p, "CNY"))
+        assertEquals("JPY", PriceParser.sourceCurrency(p, "JPY"))
+        assertEquals("JPY", PriceParser.sourceCurrency(p, "HKD"))
+    }
+
+    @Test fun rupeeSign() {
+        assertEquals("INR", single("₹250").currency)
+    }
+
+    // Numbers that are not prices
+    @Test fun ignoresChineseTableNumber() = none("檯號 12")
+    @Test fun ignoresChineseReceiptNumber() = none("单号 20261117")
+    @Test fun ignoresPhoneNumbers() = none("Tel 03-1234-5678")
+    @Test fun ignoresOpeningHours() = none("Open 11:00-22:00")
+    @Test fun ignoresNumbersInsideWords() = none("Table 4 seats")
+    @Test fun ignoresDates() = none("2026/11/10 14:32")
+    @Test fun ignoresTableNumber() = none("Table 12")
+    @Test fun ignoresSingleDigit() = none("Coffee 3")
+    @Test fun ignoresReceiptNumber() = none("Order No. 1234")
+    @Test fun ignoresCodesWithLeadingZero() = none("Store 0123")
+    @Test fun ignoresBarcodes() = none("JAN 4901234567894")
+    @Test fun ignoresPercentages() = none("Sale 30%")
+    @Test fun ignoresQuantity() = none("Onigiri x 12")
+    @Test fun ignoresJapaneseCounter() = none("レジ番号 12")
 }

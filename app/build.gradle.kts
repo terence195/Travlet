@@ -54,7 +54,15 @@ dependencies {
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
-    implementation(libs.mlkit.text.recognition.japanese) // reads Japanese and English
+    // One text-reading model per writing system; Recognizers.kt picks one from the trip currency.
+    implementation(libs.mlkit.text.recognition.latin)
+    implementation(libs.mlkit.text.recognition.chinese)
+    implementation(libs.mlkit.text.recognition.japanese)
+    implementation(libs.mlkit.text.recognition.korean)
+    implementation(libs.mlkit.text.recognition.devanagari)
+    // On-device translation of item names into English
+    implementation(libs.mlkit.translate)
+    implementation(libs.mlkit.language.id)
 
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.espresso.core)
